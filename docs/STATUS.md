@@ -4,24 +4,24 @@ Keep this file under 150 lines. When it grows, shorten older stages to two lines
 
 ## Where things stand
 
-Next: choose a host, deploy (`docs/DEPLOY.md`) and work through `docs/GO-LIVE.md`. All thirteen stages are built.
+Next: choose a host, deploy (`docs/DEPLOY.md`) and work through `docs/GO-LIVE.md`. All thirteen stages are built and merged. Full suite run 09/12/2026: 1602 passed, 1 expected failure.
 
 | Stage | State | Merged on |
 |---|---|---|
 | 0 Project pack | Done | 12/10/2026 |
 | 1 Foundation | Done | 13/10/2026 |
 | 2 Clients and contacts | Done | 13/10/2026 |
-| 3 Companies House and jobs | Built, in review | |
+| 3 Companies House and jobs | Done | 13/10/2026 |
 | 4 Services and deadlines | Done | 13/10/2026 |
-| 5 Tasks, part one | Built, in review | |
-| 6 Communications | Built, in review | |
-| 7 Onboarding and AML | Built, in review | |
-| 8 Tasks, part two | Built, in review | |
-| 9 Prospects and proposals | Built, in review | |
-| 10 Portal and requests | Built, in review | |
-| 11 Time, fees, Xero and forecast | Built, in review | |
-| 12 Import and reports | Built, in review | |
-| 13 Hardening and deployment | Built, in review | |
+| 5 Tasks, part one | Done | 13/10/2026 |
+| 6 Communications | Done | 14/10/2026 |
+| 7 Onboarding and AML | Done | 14/10/2026 |
+| 8 Tasks, part two | Done | 14/10/2026 |
+| 9 Prospects and proposals | Done | 14/10/2026 |
+| 10 Portal and requests | Done | 14/10/2026 |
+| 11 Time, fees, Xero and forecast | Done | 14/10/2026 |
+| 12 Import and reports | Done | 14/10/2026 |
+| 13 Hardening and deployment | Done | 14/10/2026 |
 
 ## Stages 0 to 12 in short
 
