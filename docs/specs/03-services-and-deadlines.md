@@ -51,7 +51,7 @@ The Services panel on the client Info tab:
 
 ## 3. How deadlines work
 
-Deadline: client, client service, rule, period key, label, period start, period end, due date, original due date, source (`companies_house`, `calculated`, `manual`), source note, status (`open`, `done`, `not_required`), done on, done by, done note, evidence, override reason. Unique on client, rule and period key.
+Deadline: client, client service, rule, period key, label, period start, period end, due date, original due date, source (`companies_house`, `calculated`, `manual`), source note, status (`open`, `done`, `not_required`), done on, done by, done note, evidence, override reason. Unique on client service, rule and period key.
 
 - Deadlines are created only for services the client takes, in state `active`. The exception is onboarding: when a client is made live, deadlines are created straight away.
 - Shown state is worked out, not stored: overdue (open and past due), due soon (within 14 days), upcoming.

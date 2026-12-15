@@ -33,7 +33,9 @@ def context(client, user) -> dict:
         "services": services,
         "monthly_total": monthly,
         "one_off_total": one_off,
-        "deadlines": client.deadlines.open().order_by("due_date")[:40],
+        "deadlines": client.deadlines.open()
+        .select_related("client_service__service")
+        .order_by("due_date")[:40],
         "tasks": Task.objects.open()
         .filter(client=client)
         .select_related("owner", "status")

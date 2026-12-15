@@ -324,7 +324,9 @@ class DeadlineActionView(StaffRequiredMixin, View):
 
     def deadline(self, pk, deadline_pk) -> Deadline:
         return get_object_or_404(
-            Deadline.objects.select_related("client"), pk=deadline_pk, client_id=pk
+            Deadline.objects.select_related("client", "client_service__service"),
+            pk=deadline_pk,
+            client_id=pk,
         )
 
     def _url(self, deadline):
@@ -339,7 +341,7 @@ class DeadlineActionView(StaffRequiredMixin, View):
         }
         return render_form(
             request,
-            title=f"{titles[self.action]}: {deadline.label}",
+            title=f"{titles[self.action]}: {deadline.rule_title}, {deadline.label}",
             form=form,
             action=reverse(
                 f"services:deadline_{self.action}", args=[deadline.client_id, deadline.pk]
