@@ -15,6 +15,7 @@ from apps import events
 from apps.accounts.models import User
 from apps.clients.models import Client
 from apps.core.dates import add_working_days, ct_payment_due, previous_working_day
+from apps.events.services import changes, snapshot
 from apps.services.models import Deadline
 
 from .models import Task, TaskKind, TaskStatus, TaskStep, TaskTemplate
@@ -154,21 +155,60 @@ def create_for_deadlines(deadlines, *, actor=None) -> list[Task]:
     return made
 
 
-def sync_due_dates(deadline: Deadline, old: date | None, new: date, *, actor=None) -> int:
-    """The task's due date follows the deadline. Done and cancelled tasks are left alone."""
+def _refresh_defaults(task: Task, previous: Deadline, deadline: Deadline) -> None:
+    """Only replace values still matching their old defaults. Staff can edit each separately."""
+    if task.source != Task.Source.GENERATED:
+        return
+    if task.period_label == previous.label:
+        task.period_label = deadline.label
+    if not task.template_id:
+        return
+    if task.title == task_name(task.template, previous):
+        task.title = task_name(task.template, deadline)
+    if previous.due_date and task.target_date == target_date_for(task.template, previous):
+        task.target_date = target_date_for(task.template, deadline)
+
+
+@transaction.atomic
+def sync_due_dates(
+    deadline: Deadline, old: date | None, new: date, *, previous: Deadline | None = None, actor=None
+) -> int:
+    """Sync open tasks, including a period move that leaves the due date unchanged."""
     count = 0
-    for task in deadline.tasks.live().filter(status__is_done=False).exclude(due_date=new):
-        before = task.due_date
+    fields = ["due_date", "title", "period_label", "target_date"]
+    tasks = (
+        deadline.tasks.open().select_related("template", "client").select_for_update(of=("self",))
+    )
+    for task in tasks:
+        before = snapshot(task, fields)
+        # Catch-up only knows the previous due date, which can differ between siblings.
+        prior = previous or Deadline(
+            due_date=task.due_date or old, period_end=deadline.period_end, label=deadline.label
+        )
+        _refresh_defaults(task, prior, deadline)
         task.due_date = new
-        task.save(update_fields=["due_date", "updated_at"])
+        diff = changes(before, snapshot(task, fields))
+        if not diff:
+            continue
+        task.save(update_fields=[*diff, "updated_at"])
+        if "due_date" in diff:
+            verb = "task.due_changed"
+            summary = (
+                f"Due date of {task.title} moved from {fmt(before['due_date'])} to "
+                f"{fmt(new)} with its deadline."
+            )
+        else:
+            verb = "task.period_changed"
+            summary = f"Updated {task.title} for the new period: {deadline.label}."
         events.record(
             actor,
-            "task.due_changed",
-            f"Due date of {task.title} moved from {fmt(before)} to {fmt(new)} with its deadline.",
+            verb,
+            summary,
             client=task.client,
             target=task,
-            old=before,
+            old=before["due_date"],
             new=new,
+            changes=diff,
         )
         count += 1
     return count

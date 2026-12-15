@@ -72,6 +72,12 @@ Older stages are shortened to two lines each. Details are in git history and eac
 - Tried here end to end with a scratch database: `/login/` and styles 200, wrong host 400, owner created, `seed_demo` refused, backup written.
 - Assumption: the beta deliberately sends no email, so staff invitations are copied from the terminal and the portal is not used until go-live with an email provider.
 
+## Practice review, 15 December 2026
+
+- Migration `services.0003` separates deadlines by client service. The next deadline and task catch-up runs restore missing work within the generation window. Review older periods separately before relying on historical records.
+- When a period moves, open generated tasks follow the new period and dates. Fields that differ from their previous template defaults keep their staff edits.
+- The importer skips conflicting client identifiers. With overwrite enabled, a fee frequency correction is recorded even when the amount stays the same. Recheck earlier imports against the original files.
+
 ## Assumptions
 
 Add one line each time a stage makes a choice that the specs and `docs/DECISIONS.md` did not cover. Give the stage number.
@@ -107,7 +113,7 @@ Add one line each time a stage makes a choice that the specs and `docs/DECISIONS
 - 9: VAT switches apply only if the practice is VAT registered; "inc. VAT" is added to amounts shown with VAT. A quarterly or annual fee shows as its own frequency with breakdown on; the monthly charge is the rounded monthly total. One-offs and the setup fee are shown apart.
 - 9: A proposal link lasts to the end of the valid-until day. Wrong, expired and cancelled links all give the same plain 404 page. Won cards cannot be dragged back. Accepting does not draft the engagement letter; staff prepare it on the Engagement tab. Link buttons in the email arrive as plain links (nh3).
 - 9: Board drops other than Lost and Won reload the page so column totals stay right.
-- 11: Hourly return uses today's agreed monthly fee times the months in the window (not Xero invoices). The window is N calendar months ending with this one.
+- Hourly return uses the agreed recurring fee at each month end and today's fee for the current month. A service counts from its start date. If missing, use the client start date, then the start of the reporting window.
 - 11: Check fee compares a client's whole month of invoiced net with the agreed fee (two invoices add up). Not invoiced counts any non-void invoice dated this month, once the set day (10) has passed.
 - 11: Contracted for past months uses today's records, so clients who have since left are missing. Ended services count up to their end date. A setup fee counts only for onboarding clients, in their expected start month.
 - 11: "Ending by month" counts services that end before the last day of that month. Proposed services of an onboarding client with no expected start start 60 days from today (setting).

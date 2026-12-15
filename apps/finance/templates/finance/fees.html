@@ -45,7 +45,7 @@
       <a class="btn btn-sm {% if window == 12 %}btn-primary{% else %}btn-secondary{% endif %}" href="?window=12" {% if window == 12 %}aria-current="page"{% endif %}>Last 12 months</a>
     </nav>
   </div>
-  <p class="muted mb-2 text-sm">Agreed fees for {{ returns.months }} months divided by hours logged since {{ returns.since|date:"d/m/Y" }}. Lowest first. The target is {{ target_rate|money }} an hour (change it in <a href="{% url 'finance:settings' %}">Settings</a>).</p>
+  <p class="muted mb-2 text-sm">Agreed recurring fees divided by all client hours logged since {{ returns.since|date:"d/m/Y" }}. We count each service at its monthly rate at each month end, using today’s rate for the current month. The target is {{ target_rate|money }} an hour (change it in <a href="{% url 'finance:settings' %}">Settings</a>).</p>
   {% if returns.rows %}
   <div class="table-wrap"><table class="table">
     <thead><tr><th scope="col">Client</th><th scope="col" class="text-right">Fees</th><th scope="col" class="text-right">Hours</th><th scope="col" class="text-right">Per hour</th><th scope="col">Against target</th></tr></thead>
@@ -56,7 +56,7 @@
   </table></div>
   {% else %}{% include "components/_empty.html" with title="No time logged against fee-paying clients" message="Log time on the Time page and the hourly return will appear here." icon_name="clock" %}{% endif %}
   {% if returns.no_time %}<details class="panel mt-3"><summary>No time logged ({{ returns.no_time|length }}) {% icon "chevron-right" "panel-chevron size-4 text-slate-400 transition-transform" %}</summary>
-    <div class="panel-body"><ul class="text-sm">{% for r in returns.no_time %}<li><a href="{% url 'clients:detail' r.client.pk %}">{{ r.client.name }}</a> <span class="muted">{{ r.monthly_fee|money }} a month</span></li>{% endfor %}</ul></div></details>{% endif %}
+    <div class="panel-body"><ul class="text-sm">{% for r in returns.no_time %}<li><a href="{% url 'clients:detail' r.client.pk %}">{{ r.client.name }}</a> <span class="muted">{{ r.fees|money }} over this period</span></li>{% endfor %}</ul></div></details>{% endif %}
 </section>
 
 <section aria-labelledby="f-clients">

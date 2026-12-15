@@ -40,6 +40,72 @@ def test_running_the_job_twice_creates_nothing_the_second_time():
     assert deadlines.generate_all(today=TODAY)["created"] == 0
 
 
+def test_services_sharing_a_period_have_separate_deadlines_and_tasks_on_every_run():
+    client = company()
+    today = date(2026, 12, 22)
+    for code in ("bookkeeping", "management_accounts"):
+        take(client, code, starts_on=today, settings=services.default_settings(service(code)))
+
+    first = deadlines.generate_for_client(client, today=today)
+    assert len(first.created) == 2
+    assert not deadlines.generate_for_client(client, today=today)
+    rows = client.deadlines.filter(period_key="2026-12-31").order_by("due_date")
+    assert [(d.rule_title, d.due_date) for d in rows] == [
+        ("Bookkeeping", date(2027, 1, 14)),
+        ("Management Accounts", date(2027, 1, 20)),
+    ]
+    assert list(client.tasks.order_by("due_date").values_list("service__code", "due_date")) == [
+        ("bookkeeping", date(2027, 1, 14)),
+        ("management_accounts", date(2027, 1, 20)),
+    ]
+
+
+def test_regeneration_repairs_a_previously_combined_period_in_place():
+    client = company()
+    today = date(2026, 12, 22)
+    bookkeeping = take(
+        client, "bookkeeping", starts_on=today, settings={"frequency": "monthly", "due_days": 14}
+    )
+    accounts = take(
+        client,
+        "management_accounts",
+        starts_on=today,
+        settings={"frequency": "monthly", "due_days": 20},
+    )
+    # Old releases kept only the first service with the second service's due date.
+    existing = Deadline.objects.create(
+        client=client,
+        client_service=bookkeeping,
+        rule="periodic",
+        period_key="2026-12-31",
+        period_end=date(2026, 12, 31),
+        label="Period ended 31/12/2026",
+        due_date=date(2027, 1, 20),
+        original_due_date=date(2027, 1, 20),
+    )
+    result = deadlines.generate_for_client(client, today=today)
+    assert result.updated == [existing]
+    existing.refresh_from_db()
+    assert existing.due_date == date(2027, 1, 14)
+    assert result.created == [accounts.deadlines.get()]
+    assert accounts.deadlines.get().tasks.get().due_date == date(2027, 1, 20)
+    assert not deadlines.generate_for_client(client, today=today)
+
+
+def test_a_completed_period_cannot_suppress_another_service_with_the_same_due_date():
+    client = company()
+    today = date(2026, 12, 22)
+    monthly = {"frequency": "monthly", "due_days": 14}
+    first = take(client, "bookkeeping", starts_on=today, settings=monthly)
+    deadlines.generate_for_client(client, today=today)
+    deadlines.mark_done(owner(), first.deadlines.get(), done_on=today)
+    other = take(client, "management_accounts", starts_on=today, settings=monthly)
+    deadlines.generate_for_client(client, today=today)
+    assert first.deadlines.get().status == Deadline.Status.DONE
+    assert other.deadlines.get().is_open
+    assert other.deadlines.get().tasks.count() == 1
+
+
 def test_a_client_without_accounts_gets_no_ch_accounts_deadline():
     client = company(
         next_accounts_made_up_to=date(2026, 12, 31), next_accounts_due=date(2027, 9, 30)
@@ -125,6 +191,42 @@ def accounts_client(**kwargs):
     )
     take(client, "accounts")
     return client
+
+
+def test_restarting_accounts_keeps_one_unfiled_obligation_and_its_tasks():
+    actor = owner()
+    client = accounts_client()
+    deadlines.generate_for_client(client, today=TODAY)
+    original = client.deadlines.get()
+    task_ids = set(original.tasks.values_list("pk", flat=True))
+    assert len(task_ids) == 2
+
+    services.end_service(actor, original.client_service, date(2026, 10, 31))
+    services.switch_on(actor, client, service("accounts"), starts_on=date(2026, 11, 1))
+    assert client.deadlines.get() == original
+    assert set(client.tasks.values_list("pk", flat=True)) == task_ids
+
+    # A later filing must still close the retained obligation after the restart.
+    client.last_accounts_made_up_to = date(2026, 3, 31)
+    client.next_accounts_made_up_to = date(2027, 3, 31)
+    client.next_accounts_due = date(2027, 12, 31)
+    client.save()
+    result = deadlines.generate_for_client(client, today=date(2026, 11, 2))
+    assert result.done == [original]
+    assert len(result.created) == 1
+    assert not deadlines.generate_for_client(client, today=date(2026, 11, 2))
+
+
+def test_restart_does_not_duplicate_a_period_already_filed_by_staff():
+    actor = owner()
+    client = accounts_client()
+    deadlines.generate_for_client(client, today=TODAY)
+    original = client.deadlines.get()
+    deadlines.mark_done(actor, original, done_on=TODAY)
+    services.end_service(actor, original.client_service, date(2026, 10, 31))
+    services.switch_on(actor, client, service("accounts"), starts_on=date(2026, 11, 1))
+    assert client.deadlines.get().status == Deadline.Status.DONE
+    assert client.tasks.count() == 2
 
 
 def test_ch_accounts_deadline_is_created_with_the_companies_house_source():
@@ -314,13 +416,14 @@ def test_shown_state_is_worked_out_not_stored():
     assert deadline.shown_state(date(2026, 11, 8)) == "done"
 
 
-def test_the_uniqueness_is_on_client_rule_and_period_key():
+def test_the_uniqueness_is_on_client_service_rule_and_period_key():
     from django.db import IntegrityError, transaction
 
     client, deadline = make_deadline()
     with pytest.raises(IntegrityError), transaction.atomic():
         Deadline.objects.create(
             client=client,
+            client_service=deadline.client_service,
             rule=deadline.rule,
             period_key=deadline.period_key,
             label="x",
