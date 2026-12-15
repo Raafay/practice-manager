@@ -14,7 +14,8 @@ from apps.comms.models import MessageTemplate, QueuedMessage
 from apps.events.models import ActivityEvent
 from apps.finance import chase, fees, invoicing, summary, sync, targets
 from apps.finance.models import FinanceSettings, Target, XeroConnection, XeroContact, XeroInvoice
-from apps.finance.tests.helpers import live_client
+from apps.finance.tests.helpers import give_service, live_client
+from apps.services import services as service_actions
 from apps.timekeeping import services as time_services
 
 pytestmark = pytest.mark.django_db
@@ -140,6 +141,48 @@ def test_hourly_return_window_excludes_older_time():
     time_services.log_time(staff(), minutes=60, client=c, on_date=date(2026, 5, 4))
     assert fees.hourly_return(3, Decimal("60"), TODAY)["rows"] == []
     assert len(fees.hourly_return(12, Decimal("60"), TODAY)["rows"]) == 1
+
+
+def test_hourly_return_for_a_first_month_does_not_invent_prior_fees():
+    client = live_client("New Ltd", "accounts", 300, since=date(2026, 10, 1))
+    time_services.log_time(staff(), minutes=600, client=client, on_date=TODAY)
+    report = fees.hourly_return(12, Decimal("60"), date(2026, 10, 31))
+    (row,) = report["rows"]
+    assert (row.fees, row.hours, row.rate) == (Decimal("300"), Decimal("10"), Decimal("30"))
+    assert report["below"] == [row]
+
+
+def test_hourly_return_uses_each_service_only_while_it_was_active(django_assert_num_queries):
+    client = ClientFactory(name="Mixed Ltd", client_since=date(2026, 8, 1))
+    give_service(client, "accounts", 300, starts=date(2026, 9, 15))
+    give_service(client, "vat", 100, "quarterly", state="ended", ends=date(2026, 8, 31))
+    give_service(client, "bookkeeping", 500, starts=date(2026, 10, 21))
+    give_service(client, "payroll", 50, state="proposed")
+    give_service(client, "training", 600, "one_off")
+    live_client("Second Ltd", "accounts", 500, since=date(2026, 10, 1))
+    live_client("Tomorrow Ltd", "vat", 90, since=date(2026, 10, 21))
+    time_services.log_time(staff(), minutes=60, client=client, on_date=TODAY)
+    with django_assert_num_queries(3):
+        report = fees.hourly_return(3, Decimal("60"), TODAY)
+    (row,) = report["rows"]
+    assert row.fees == Decimal("633.33")  # August VAT and two months of accounts
+    assert row.monthly_fee == Decimal("300")
+    assert [r.client.name for r in report["no_time"]] == ["Second Ltd"]
+
+
+def test_hourly_return_uses_effective_fees_and_excludes_future_changes():
+    client = live_client("Review Ltd", "accounts", 100, since=date(2026, 8, 1))
+    service = client.client_services.get()
+    actor = owner()
+    for day, amount, frequency in [
+        (date(2026, 9, 1), "150", "monthly"),
+        (date(2026, 10, 1), "2400", "annual"),
+        (date(2026, 10, 21), "2400", "monthly"),
+    ]:
+        service_actions.change_fee(actor, service, Decimal(amount), frequency, effective_on=day)
+    (row,) = fees.hourly_return(3, Decimal("60"), TODAY)["no_time"]
+    assert row.fees == Decimal("450")  # £100 + £150 + £200
+    assert row.monthly_fee == Decimal("200")
 
 
 # ---------------------------------------------------------------- lists from Xero
