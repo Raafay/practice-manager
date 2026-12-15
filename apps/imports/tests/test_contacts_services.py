@@ -4,6 +4,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.utils import timezone
 
 from apps.clients.models import Client, ClientContact, Contact
@@ -94,16 +95,19 @@ def test_services_are_created_with_fees_and_deadlines(clients):
     assert Deadline.objects.filter(client=clients["X001"]).exists()
 
 
-def test_a_fee_needs_fees_view(clients):
+@pytest.mark.parametrize(("column", "value"), [("Fee", "10"), ("Frequency", "annual")])
+def test_a_fee_needs_fees_view(clients, column, value):
     from apps.pipeline.tests.helpers import no_fee_staff
 
     actor = no_fee_staff()
     actor.extra_rights = ["data.import"]
     actor.save()
-    raw = csv_bytes("Client,Service,Fee", "X001,Accounts,10")
+    raw = csv_bytes(f"Client,Service,{column}", f"X001,Accounts,{value}")
     run = services.start_run(actor, "services", "s.csv", raw)
-    with pytest.raises(Exception, match="cannot see fees"):
+    with pytest.raises(ValidationError, match="cannot see fees"):
         services.set_mapping(actor, run, run.mapping, overwrite=False)
+    with pytest.raises(PermissionDenied):
+        services.run_import(actor, run)
 
 
 def test_an_existing_service_gets_its_empty_fee_filled(clients):
@@ -112,6 +116,37 @@ def test_an_existing_service_gets_its_empty_fee_filled(clients):
     assert run.counts["updated"] == 1
     cs.refresh_from_db()
     assert cs.fee_amount == Decimal("1200.00")
+    assert cs.fee_frequency == "annual"
+
+
+@pytest.mark.parametrize("fee", ["1200", ""])
+def test_changing_only_the_billing_frequency_requires_overwrite_and_is_logged_once(clients, fee):
+    actor = boss()
+    cs = take(clients["X001"], "accounts", fee_amount=Decimal("1200"), fee_frequency="monthly")
+    raw = csv_bytes("Client,Service,Fee,Frequency", f"X001,Accounts,{fee},Annual")
+    assert imported(actor, "services", "fees.csv", raw).counts["updated"] == 0
+    cs.refresh_from_db()
+    assert cs.fee_frequency == "monthly"
+    assert not cs.fee_changes.exists()
+    run = imported(actor, "services", "fees.csv", raw, overwrite=True)
+    cs.refresh_from_db()
+    assert run.counts["updated"] == 1
+    assert cs.monthly_equivalent == Decimal("100.00")
+    repeat = imported(actor, "services", "fees.csv", raw, overwrite=True)
+    assert repeat.counts["updated"] == 0
+    change = cs.fee_changes.get()
+    assert (change.old_frequency, change.new_frequency) == ("monthly", "annual")
+    assert change.old_amount == change.new_amount == Decimal("1200")
+    assert change.changed_by == actor
+
+
+def test_a_client_link_matching_different_records_cannot_change_fees(clients):
+    # One client's reference is another client's company number.
+    Client.objects.filter(pk=clients["X002"].pk).update(reference="09999901")
+    raw = csv_bytes("Client,Service,Fee", "09999901,Accounts,1200")
+    run = imported(boss(), "services", "ambiguous.csv", raw, overwrite=True)
+    assert run.counts == {"created": 0, "updated": 0, "failed": 1}
+    assert not ClientService.objects.exists()
 
 
 # ---------------------------------------------------------------- undo
