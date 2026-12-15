@@ -14,5 +14,5 @@ def on_deadlines_created(sender, client, deadlines, actor=None, **kwargs):
 
 
 @receiver(deadline_date_changed, sender=Deadline, dispatch_uid="tasks_deadline_date_changed")
-def on_deadline_date_changed(sender, deadline, old, new, actor=None, **kwargs):
-    generation.sync_due_dates(deadline, old, new, actor=actor)
+def on_deadline_date_changed(sender, deadline, old, new, actor=None, previous=None, **kwargs):
+    generation.sync_due_dates(deadline, old, new, previous=previous, actor=actor)

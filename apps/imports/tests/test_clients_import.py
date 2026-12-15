@@ -144,6 +144,50 @@ def test_matching_by_company_number_then_name_without_case():
     assert targets[2] == by_number.pk and targets[4] == by_name.pk
 
 
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_conflicting_client_identifiers_are_skipped_even_with_overwrite(overwrite):
+    actor = boss()
+    first = ClientFactory(reference="X001", name="First Ltd", company_number="09999901")
+    second = ClientFactory(reference="X002", name="Second Ltd", company_number="09999902")
+    data = csv_bytes(
+        "Client Code,Client Name,Company Number,Email",
+        "x001,Second Ltd,9999902,wrong@example.com",
+        "X002,Second Ltd,09999902,right@example.com",
+    )
+    run = ready(actor, "clients", "conflict.csv", data, overwrite=overwrite)
+    preview = services.check(run)
+    assert preview.counts == {"create": 0, "update": 1, "problems": 1}
+    assert "different clients" in preview.failed[0].problems[0]
+    result = services.run_import(actor, run)
+    assert result.counts == {"created": 0, "updated": 1, "failed": 1}
+    assert services.failure_rows(result)[0]["row"] == 2
+    first.refresh_from_db()
+    second.refresh_from_db()
+    assert (first.name, first.email) == ("First Ltd", "")
+    assert second.email == "right@example.com"
+
+
+def test_a_company_number_cannot_disagree_with_the_existing_client():
+    first = ClientFactory(reference="X001", name="First Ltd", company_number="09999901")
+    data = csv_bytes("Ref,Name,Company Number,Email", "X001,First Ltd,9999902,wrong@example.com")
+    run = imported(boss(), "clients", "wrong-number.csv", data, overwrite=True)
+    assert run.counts == {"created": 0, "updated": 0, "failed": 1}
+    first.refresh_from_db()
+    assert first.email == ""
+
+
+def test_a_shared_name_needs_a_unique_match():
+    first = ClientFactory(name="Sample Ltd", reference="X001")
+    second = ClientFactory(name="Sample Ltd", reference="X002")
+    raw = csv_bytes("Ref,Name,Email", ",Sample Ltd,unknown@example.com")
+    assert imported(boss(), "clients", "ambiguous.csv", raw).counts["failed"] == 1
+    raw = csv_bytes("Ref,Name,Email", "x001,SAMPLE LTD,first@example.com")
+    assert imported(boss(), "clients", "identified.csv", raw).counts["updated"] == 1
+    first.refresh_from_db()
+    second.refresh_from_db()
+    assert (first.email, second.email) == ("first@example.com", "")
+
+
 def test_unknown_manager_and_missing_type_are_problems():
     raw = csv_bytes("Name,Type,Manager", "Example One Ltd,Ltd,Nobody Here", "Example Two Ltd,,")
     result = services.check(ready(boss(), "clients", "x.csv", raw))

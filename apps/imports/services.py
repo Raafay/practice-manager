@@ -167,8 +167,8 @@ def set_mapping(
             errors.append(f"“{known[key].label}” is matched to more than one column.")
     errors = list(dict.fromkeys(errors))
     errors += _missing_fields(run.kind, set(chosen))
-    if "fee" in chosen and not actor.can("fees.view"):
-        errors.append("You cannot see fees, so the fee column cannot be imported.")
+    if {"fee", "frequency"}.intersection(chosen) and not actor.can("fees.view"):
+        errors.append("You cannot see fees, so fees and billing frequencies cannot be imported.")
     if errors:
         raise ValidationError(errors)
     run.mapping = mapping
@@ -235,37 +235,67 @@ def _safe_number(text: str) -> str:
 
 
 class ClientFinder:
-    """Find a client by reference, then company number, then exact name (any case)."""
+    """Keep all possible matches. A duplicate identifier must never select the last row."""
 
     def __init__(self):
         self.by_ref, self.by_number, self.by_name = {}, {}, {}
-        self.ambiguous_names: set[str] = set()
         self.info = {}
         for pk, ref, number, name, status, ctype, since in Client.objects.values_list(
             "pk", "reference", "company_number", "name", "status", "client_type", "client_since"
         ):
-            self.info[pk] = {"name": name, "status": status, "type": ctype, "since": since}
-            if ref:
-                self.by_ref[ref.lower()] = pk
             if number:
-                self.by_number[_safe_number(number) or number] = pk
-            key = name.strip().lower()
-            if key in self.by_name and self.by_name[key] != pk:
-                self.ambiguous_names.add(key)
-            self.by_name[key] = pk
+                number = _safe_number(number) or number
+            self.info[pk] = {
+                "name": name,
+                "status": status,
+                "type": ctype,
+                "since": since,
+                "number": number,
+            }
+            if ref:
+                self.by_ref.setdefault(ref.strip().lower(), set()).add(pk)
+            if number:
+                self.by_number.setdefault(number, set()).add(pk)
+            if name.strip():
+                self.by_name.setdefault(name.strip().lower(), set()).add(pk)
+
+    def match_row(self, ref: str, number: str, name: str) -> tuple[int | None, str]:
+        """A known identifier can disambiguate a shared name, but cannot override a conflict."""
+        matches = [
+            self.by_ref.get(ref.lower()),
+            self.by_number.get(number),
+            self.by_name.get(name.lower()),
+        ]
+        known = [ids for ids in matches if ids]
+        if not known:
+            return None, ""
+        candidates = set.intersection(*known)
+        if not candidates:
+            return None, (
+                "The identifiers match different clients. "
+                "Check the reference, company number and name."
+            )
+        if len(candidates) > 1:
+            return None, "More than one client matches this row. Add a unique client reference."
+        target = candidates.pop()
+        stored = self.info[target]["number"]
+        if number and stored and number != stored:
+            return None, "The company number differs from the one on this client's record."
+        return target, ""
 
     def find(self, text: str) -> tuple[int | None, str]:
         """(client pk, problem). Accepts a reference, a company number or a name."""
         key = text.strip().lower()
-        if key in self.by_ref:
-            return self.by_ref[key], ""
-        number = _safe_number(text)
-        if number and number in self.by_number:
-            return self.by_number[number], ""
-        if key in self.ambiguous_names:
-            return None, f"Client: more than one client is called “{text}”. Use the reference."
-        if key in self.by_name:
-            return self.by_name[key], ""
+        # A single "Client" column does not tell us which kind of identifier was supplied.
+        matches = set().union(
+            self.by_ref.get(key, ()),
+            self.by_number.get(_safe_number(text), ()),
+            self.by_name.get(key, ()),
+        )
+        if len(matches) > 1:
+            return None, "More than one client matches this value. Use a unique identifier."
+        if matches:
+            return matches.pop(), ""
         return None, f"Client: no client matches “{text}”."
 
 
@@ -313,7 +343,7 @@ def check(run: ImportRun) -> CheckResult:
 
 def _check_clients(run: ImportRun, rows: list[Row]) -> None:
     finder = ClientFinder()
-    people = PeopleFinder()
+    people = None
     seen: dict[tuple, int] = {}
     for row in rows:
         v = row.values
@@ -321,17 +351,10 @@ def _check_clients(run: ImportRun, rows: list[Row]) -> None:
         number = v.get("company_number", "")
         name = v.get("name", "")
         row.label = name or ref or number
-        target = None
-        if ref and ref.lower() in finder.by_ref:
-            target = finder.by_ref[ref.lower()]
-        elif number and number in finder.by_number:
-            target = finder.by_number[number]
-        elif name and name.lower() in finder.ambiguous_names:
-            row.problems.append(f"Name: more than one client is called “{name}”. Add a reference.")
-        elif name and name.lower() in finder.by_name:
-            target = finder.by_name[name.lower()]
-        if ref and target and finder.by_ref.get(ref.lower(), target) != target:
-            row.problems.append(f"Client reference: {ref} already belongs to another client.")
+        target, problem = finder.match_row(ref, number, name)
+        if problem:
+            row.problems.append(problem)
+            continue
         keys = [("reference", ref.lower()), ("company number", number), ("name", name.lower())]
         for what, value in keys:
             if value and (what, value) in seen:
@@ -345,6 +368,8 @@ def _check_clients(run: ImportRun, rows: list[Row]) -> None:
                 seen.setdefault((what, value), row.number)
         for key, label in (("manager", "Manager"), ("partner", "Partner")):
             if key in v:
+                if people is None:
+                    people = PeopleFinder()
                 found = people.find(v[key])
                 if found is None:
                     row.problems.append(f"{label}: nobody on the team matches “{v[key]}”.")
@@ -503,7 +528,6 @@ def run_import(actor, run: ImportRun) -> ImportRun:
     require_import(actor)
     if run.state != ImportRun.State.UPLOADED:
         raise ValidationError("This file has already been imported.")
-    result = check(run)
     now = timezone.now()
     importer = {
         Kind.CLIENTS: _import_clients,
@@ -514,6 +538,8 @@ def run_import(actor, run: ImportRun) -> ImportRun:
         run = ImportRun.objects.select_for_update().get(pk=run.pk)
         if run.state != ImportRun.State.UPLOADED:
             raise ValidationError("This file has already been imported.")
+        # Validate and write against the same mapping and overwrite choice.
+        result = check(run)
         created, updated, after = importer(actor, run, result, now)
         run.state = ImportRun.State.DONE
         run.imported_at = now
@@ -905,6 +931,8 @@ def _update_link(link: ClientContact, v: dict, overwrite: bool) -> bool:
 
 
 def _import_services(actor, run, result: CheckResult, now):
+    if {"fee", "frequency"}.intersection(run.mapping.values()) and not actor.can("fees.view"):
+        raise PermissionDenied
     today = timezone.localdate()
     clients = {c.pk: c for c in Client.objects.filter(pk__in=_client_ids(result))}
     services = {s.pk: s for s in Service.objects.all()}
@@ -949,10 +977,13 @@ def _import_services(actor, run, result: CheckResult, now):
         v = row.values
         old_amount, old_frequency = cs.fee_amount, cs.fee_frequency
         fields = []
-        if "fee" in v and (run.overwrite or cs.fee_amount is None) and v["fee"] != cs.fee_amount:
-            cs.fee_amount = v["fee"]
-            fields.append("fee_amount")
-            if "frequency" in v:
+        # A new fee supplies its own billing period. Otherwise the existing terms
+        # stay in place unless the owner has explicitly allowed overwrites.
+        if run.overwrite or (old_amount is None and "fee" in v):
+            if "fee" in v and v["fee"] != old_amount:
+                cs.fee_amount = v["fee"]
+                fields.append("fee_amount")
+            if "frequency" in v and v["frequency"] != old_frequency:
                 cs.fee_frequency = v["frequency"]
                 fields.append("fee_frequency")
         new_start = v.get("start_date")
@@ -967,7 +998,7 @@ def _import_services(actor, run, result: CheckResult, now):
         if fields:
             cs.save(update_fields=[*fields, "updated_at"])
             updated += 1
-            if "fee_amount" in fields:
+            if "fee_amount" in fields or "fee_frequency" in fields:
                 changes.append(
                     FeeChange(
                         client_service=cs,

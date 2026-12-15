@@ -7,10 +7,10 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from django.db.models import Sum
+from django.db.models import Prefetch, Q, Sum
 
 from apps.clients.models import Client
-from apps.core.dates import add_months
+from apps.core.dates import add_months, month_end
 from apps.core.money import to_pounds
 from apps.services.fees import monthly_equivalent
 from apps.services.models import ClientService, FeeChange
@@ -144,12 +144,68 @@ class ReturnRow:
         return to_pounds(self.fees / (Decimal(self.minutes) / 60))
 
 
-def hourly_return(months: int, target_rate: Decimal, today: date | None = None) -> dict:
-    """Agreed fees over the window divided by hours logged in it, lowest first.
+def _fees_in_window(since: date, today: date, minutes: dict[int, int]) -> list[ReturnRow]:
+    """Use the recurring fee at each month end, with today closing the current month.
 
-    The window is `months` calendar months ending with this one (so far). Fees are today's agreed
-    monthly fee times the months in the window (the rate to compare, not an invoiced figure).
+    A service can start before it is entered. The initial fee record (no old frequency)
+    describes that starting fee. Only subsequent changes replace it on their effective
+    dates. Include future changes so we can recover the preceding fee as of today.
     """
+    cutoffs = []
+    month = since
+    while month <= today:
+        cutoffs.append(min(today, month_end(month.year, month.month)))
+        month = add_months(month, 1)
+
+    changes = (
+        FeeChange.objects.filter(effective_on__gte=since)
+        .exclude(old_frequency="", old_amount__isnull=True)
+        .order_by("effective_on", "pk")
+    )
+    services = (
+        ClientService.objects.filter(client__status__in=LIVE)
+        .filter(
+            Q(state=ClientService.State.ACTIVE)
+            | Q(state=ClientService.State.ENDED, ends_on__gte=since)
+        )
+        .exclude(starts_on__gt=today)
+        .select_related("client")
+        .prefetch_related(Prefetch("fee_changes", queryset=changes, to_attr="revisions"))
+        .order_by("client__name", "client_id")
+    )
+    rows = {}
+    for service in services:
+        start = service.starts_on or service.client.client_since or since
+        amount, frequency = service.fee_amount, service.fee_frequency
+        revisions = iter(service.revisions)
+        change = next(revisions, None)
+        if change:
+            amount, frequency = change.old_amount, change.old_frequency
+        for day in cutoffs:
+            if day < start or (service.ends_on and day > service.ends_on):
+                continue
+            while change and change.effective_on <= day:
+                amount, frequency = change.new_amount, change.new_frequency
+                change = next(revisions, None)
+            if amount is None or frequency == ClientService.Frequency.ONE_OFF:
+                continue
+            if service.client_id not in rows:
+                rows[service.client_id] = ReturnRow(
+                    service.client,
+                    Decimal("0.00"),
+                    Decimal("0.00"),
+                    minutes.get(service.client_id, 0),
+                )
+            row = rows[service.client_id]
+            fee = _recurring(amount, frequency)
+            row.fees += fee
+            if day == today:
+                row.monthly_fee += fee
+    return list(rows.values())
+
+
+def hourly_return(months: int, target_rate: Decimal, today: date | None = None) -> dict:
+    """Agreed recurring fees divided by all client hours in the same window, lowest first."""
     from django.utils import timezone
 
     today = today or timezone.localdate()
@@ -160,11 +216,7 @@ def hourly_return(months: int, target_rate: Decimal, today: date | None = None) 
         .annotate(total=Sum("minutes"))
     )
     rows, no_time = [], []
-    for entry in summary().clients:
-        client = entry["client"]
-        row = ReturnRow(
-            client, entry["monthly"], entry["monthly"] * months, minutes.get(client.pk, 0)
-        )
+    for row in _fees_in_window(since, today, minutes):
         (rows if row.minutes else no_time).append(row)
     rows.sort(key=lambda r: (r.rate, r.client.name))
     for row in rows:

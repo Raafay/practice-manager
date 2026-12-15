@@ -191,7 +191,78 @@ def test_due_date_follows_a_companies_house_change_and_is_logged():
     assert ActivityEvent.objects.filter(verb="task.due_changed").count() == 2
 
 
+@pytest.mark.parametrize(
+    ("new_due", "preparation", "submission", "verb"),
+    [
+        (date(2027, 3, 31), date(2027, 1, 29), date(2027, 3, 1), "task.due_changed"),
+        (date(2026, 12, 31), date(2026, 10, 30), date(2026, 12, 1), "task.period_changed"),
+    ],
+)
+def test_moved_year_end_updates_open_tasks_even_if_due_date_stays_put(
+    new_due, preparation, submission, verb
+):
+    client = accounts_client(
+        next_accounts_made_up_to=date(2026, 3, 31), next_accounts_due=date(2026, 12, 31)
+    )
+    ids = set(client.tasks.values_list("pk", flat=True))
+    client.next_accounts_made_up_to = date(2026, 6, 30)
+    client.next_accounts_due = new_due
+    client.save()
+    deadlines.generate_for_client(client, today=TODAY)
+    deadlines.generate_for_client(client, today=TODAY)
+    assert set(client.tasks.values_list("pk", flat=True)) == ids
+    assert set(client.tasks.values_list("period_label", flat=True)) == {"Year end 30/06/2026"}
+    assert set(client.tasks.values_list("due_date", flat=True)) == {new_due}
+    assert dict(client.tasks.values_list("title", "target_date")) == {
+        "Accounts Preparation Year End 30/06/2026": preparation,
+        "Companies House Submission Year End 30/06/2026": submission,
+    }
+    logged = ActivityEvent.objects.filter(verb=verb)
+    assert logged.count() == 2
+    assert logged.first().data["changes"]["period_label"]["old"] == "Year end 31/03/2026"
+
+
+def test_moved_period_keeps_staff_edits_field_by_field():
+    client = accounts_client()
+    actor = owner()
+    prep = client.tasks.get(title__startswith="Accounts Preparation")
+    filing = client.tasks.get(title__startswith="Companies House")
+    services.set_field(actor, prep, "title", "Review with partner")
+    services.set_field(actor, prep, "target_date", date(2027, 5, 10))
+    services.set_field(actor, filing, "period_label", "Custom reporting period")
+    client.next_accounts_made_up_to = date(2027, 3, 31)
+    client.next_accounts_due = date(2027, 12, 31)
+    client.save()
+    deadlines.generate_for_client(client, today=TODAY)
+    prep.refresh_from_db()
+    filing.refresh_from_db()
+    assert prep.title == "Review with partner" and prep.target_date == date(2027, 5, 10)
+    assert prep.period_label == "Year end 31/03/2027"
+    assert filing.title == "Companies House Submission Year End 31/03/2027"
+    assert filing.target_date == date(2027, 12, 1)
+    assert filing.period_label == "Custom reporting period"
+    assert prep.due_date == filing.due_date == date(2027, 12, 31)
+
+
+def test_moved_period_leaves_done_and_cancelled_tasks_alone():
+    client = accounts_client()
+    actor = owner()
+    prep, filing = client.tasks.all()
+    services.complete(actor, prep)
+    services.cancel(actor, filing)
+    fields = ("title", "period_label", "target_date", "due_date")
+    before = list(client.tasks.values_list(*fields))
+    client.next_accounts_made_up_to = date(2027, 3, 31)
+    client.next_accounts_due = date(2027, 12, 31)
+    client.save()
+    deadlines.generate_for_client(client, today=TODAY)
+    assert list(client.tasks.values_list(*fields)) == before
+
+
 def test_due_date_follows_a_date_changed_by_hand():
+    vat = template("vat", "vat_return")
+    vat.name_pattern = "File VAT by {due_date}"
+    vat.save()
     client = ClientFactory(vat_frequency="monthly")
     take(client, "vat", starts_on=date(2026, 9, 1))
     deadlines.generate_for_client(client, today=TODAY)
@@ -201,6 +272,8 @@ def test_due_date_follows_a_date_changed_by_hand():
     deadlines.change_due_date(owner(), deadline, new, reason="HMRC extension")
     task.refresh_from_db()
     assert task.due_date == new
+    assert task.title == f"File VAT by {new:%d/%m/%Y}"
+    assert task.target_date == generation.target_date_for(vat, deadline)
 
 
 def test_catch_up_repairs_a_drifted_due_date():

@@ -1,11 +1,12 @@
 """Working out which deadlines each client should have, and acting on them.
 
 `generate_for_client` is the one entry point for creating deadlines. It is safe to
-run twice: periods are matched on client, rule and period key (CORRECTIONS 8).
+run twice: periods are matched on client service, rule and period key (CORRECTIONS 8).
 """
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
@@ -26,7 +27,7 @@ LOOKBACK_DAYS = 60
 
 # The tasks app listens to these; services never imports tasks.
 deadlines_created = Signal()  # client, deadlines, actor
-deadline_date_changed = Signal()  # deadline, old, new, actor
+deadline_date_changed = Signal()  # deadline, previous (before edits), old, new, actor
 
 CH_RULES = {
     "ch_accounts": "last_accounts_made_up_to",
@@ -161,66 +162,88 @@ def _apply_rule(client, cs, rule_name, today, actor) -> Result:
     return result
 
 
+def _service_deadlines(cs: ClientService, rule_name: str):
+    """Keep obligations for the same service across a stop and restart.
+
+    A new subscription gets a new ClientService id. Reuse existing deadlines for
+    that client and catalogue service so that earlier work is neither duplicated
+    nor reassigned. A different service using the same rule has its own deadlines.
+    """
+    return Deadline.objects.filter(
+        client_id=cs.client_id, client_service__service_id=cs.service_id, rule=rule_name
+    ).select_for_update(of=("self",))
+
+
 def _apply_period(client, cs, rule_name, period: Period, actor, result: Result) -> None:
-    row = Deadline.objects.filter(client=client, rule=rule_name, period_key=period.key).first()
-    if row is None:
-        row = Deadline.objects.create(
-            client=client,
-            client_service=cs,
-            rule=rule_name,
-            period_key=period.key,
-            label=period.label,
-            period_start=period.period_start,
-            period_end=period.period_end,
-            due_date=period.due_date,
-            original_due_date=period.due_date,
-            source=period.source,
-            source_note=period.note,
-        )
+    row, created = _service_deadlines(cs, rule_name).get_or_create(
+        client=client,
+        rule=rule_name,
+        period_key=period.key,
+        defaults={
+            "client_service": cs,
+            "label": period.label,
+            "period_start": period.period_start,
+            "period_end": period.period_end,
+            "due_date": period.due_date,
+            "original_due_date": period.due_date,
+            "source": period.source,
+            "source_note": period.note,
+        },
+    )
+    if created:
         result.created.append(row)
         return
-    if row.client_service_id is None:
-        row.client_service = cs
-        row.save(update_fields=["client_service", "updated_at"])
     if row.status != Deadline.Status.OPEN or row.source == Deadline.Source.MANUAL:
         return
-    changed = _refresh(row, period)
-    if changed:
+    previous = _refresh(row, period)
+    if previous is not None:
         events.record(
             actor,
             "deadline.updated",
-            f"{row.label}: due date changed from {fmt(changed['due_date'])} to "
+            f"{row.label}: due date changed from {fmt(previous.due_date)} to "
             f"{fmt(row.due_date)} for {client.name}.",
             client=client,
             target=row,
-            old=changed["due_date"],
+            old=previous.due_date,
             new=row.due_date,
             source=row.source,
         )
-        deadline_date_changed.send(
-            sender=Deadline, deadline=row, old=changed["due_date"], new=row.due_date, actor=actor
-        )
+        _notify_change(row, previous, actor)
         result.updated.append(row)
 
 
-def _refresh(row: Deadline, period: Period) -> dict | None:
-    """Bring an open, unedited deadline in line with its rule. Returns the old due date."""
+def _notify_change(row: Deadline, previous: Deadline, actor) -> None:
+    """Tasks need the original period and dates to distinguish defaults from staff edits."""
+    deadline_date_changed.send(
+        sender=Deadline,
+        deadline=row,
+        previous=previous,
+        old=previous.due_date,
+        new=row.due_date,
+        actor=actor,
+    )
+
+
+def _refresh(row: Deadline, period: Period) -> Deadline | None:
+    """Bring an open, unedited deadline in line with its rule. Return its previous state."""
     if (
         row.due_date == period.due_date
         and row.label == period.label
         and row.period_start == period.period_start
+        and row.period_end == period.period_end
         and row.source == period.source
         and row.source_note == period.note
     ):
         return None
-    old = {"due_date": row.due_date}
+    previous = copy(row)
     row.due_date = row.original_due_date = period.due_date
     row.label = period.label
+    row.period_end = period.period_end
     row.period_start = period.period_start
     row.source = period.source
     row.source_note = period.note
     row.save()
-    return old
+    return previous
 
 
 def _filings_seen(client, cs, rule_name, today, actor, result: Result) -> None:
@@ -228,7 +251,7 @@ def _filings_seen(client, cs, rule_name, today, actor, result: Result) -> None:
     last = getattr(client, CH_RULES[rule_name])
     if not last:
         return
-    for row in Deadline.objects.filter(client=client, rule=rule_name, status=Deadline.Status.OPEN):
+    for row in _service_deadlines(cs, rule_name).open():
         if row.period_end and last >= row.period_end:
             row.status = Deadline.Status.DONE
             row.done_on = today
@@ -247,21 +270,16 @@ def _filings_seen(client, cs, rule_name, today, actor, result: Result) -> None:
 
 def _move_open_period(client, cs, rule_name, period: Period, actor, result: Result) -> None:
     """The year end moved with no filing: update the open deadline in place."""
-    if Deadline.objects.filter(client=client, rule=rule_name, period_key=period.key).exists():
+    if _service_deadlines(cs, rule_name).filter(period_key=period.key).exists():
         return
-    row = (
-        Deadline.objects.filter(client=client, rule=rule_name, status=Deadline.Status.OPEN)
-        .order_by("due_date")
-        .first()
-    )
+    row = _service_deadlines(cs, rule_name).open().order_by("due_date").first()
     if row is None:
         return
-    old_end = row.period_end
+    previous = copy(row)
     row.period_key = period.key
     row.period_end = period.period_end
     row.period_start = period.period_start
     row.label = period.label
-    old_due = row.due_date
     row.due_date = row.original_due_date = period.due_date
     row.source = period.source
     row.source_note = period.note
@@ -269,18 +287,15 @@ def _move_open_period(client, cs, rule_name, period: Period, actor, result: Resu
     events.record(
         actor,
         "deadline.updated",
-        f"Companies House: period end for {row.rule_title} moved from {fmt(old_end)} "
-        f"to {fmt(period.period_end)}; due {fmt(old_due)} became {fmt(period.due_date)} "
+        f"Companies House: period end for {row.rule_title} moved from {fmt(previous.period_end)} "
+        f"to {fmt(period.period_end)}; due {fmt(previous.due_date)} became {fmt(period.due_date)} "
         f"for {client.name}.",
         client=client,
         target=row,
-        old_period_end=old_end,
+        old_period_end=previous.period_end,
         new_period_end=period.period_end,
     )
-    if old_due != row.due_date:
-        deadline_date_changed.send(
-            sender=Deadline, deadline=row, old=old_due, new=row.due_date, actor=actor
-        )
+    _notify_change(row, previous, actor)
     result.updated.append(row)
 
 
@@ -363,6 +378,7 @@ def reopen(actor, deadline: Deadline) -> Deadline:
     return deadline
 
 
+@transaction.atomic
 def change_due_date(actor, deadline: Deadline, new_date: date, *, reason: str) -> Deadline:
     reason = reason.strip()
     if not reason:
@@ -373,7 +389,7 @@ def change_due_date(actor, deadline: Deadline, new_date: date, *, reason: str) -
         raise _not_open(deadline)
     if new_date == deadline.due_date:
         raise ValidationError("That is already the due date.")
-    old = deadline.due_date
+    previous = copy(deadline)
     deadline.due_date = new_date  # original_due_date keeps the calculated date
     deadline.source = Deadline.Source.MANUAL
     deadline.override_reason = reason[:300]
@@ -383,15 +399,13 @@ def change_due_date(actor, deadline: Deadline, new_date: date, *, reason: str) -
         actor,
         "deadline.date_changed",
         f"{actor} changed the due date of {deadline.label} ({deadline.rule_title}) "
-        f"from {fmt(old)} to {fmt(new_date)}: {reason}",
+        f"from {fmt(previous.due_date)} to {fmt(new_date)}: {reason}",
         client=deadline.client,
         target=deadline,
-        old=old,
+        old=previous.due_date,
         new=new_date,
         original=deadline.original_due_date,
         reason=reason,
     )
-    deadline_date_changed.send(
-        sender=Deadline, deadline=deadline, old=old, new=new_date, actor=actor
-    )
+    _notify_change(deadline, previous, actor)
     return deadline

@@ -171,7 +171,8 @@ class Deadline(TimeStampedModel):
         ordering = ["due_date", "label"]
         constraints = [
             models.UniqueConstraint(
-                fields=["client", "rule", "period_key"], name="one_deadline_per_period"
+                fields=["client_service", "rule", "period_key"],
+                name="one_deadline_per_service_period",
             )
         ]
 
@@ -186,6 +187,9 @@ class Deadline(TimeStampedModel):
     def rule_title(self) -> str:
         from .rules import REGISTRY
 
+        # Generic schedules share a rule, so show which service this row belongs to.
+        if self.rule == "periodic" and self.client_service_id is not None:
+            return self.client_service.service.name
         info = REGISTRY.get(self.rule)
         return info.title if info else self.rule
 
