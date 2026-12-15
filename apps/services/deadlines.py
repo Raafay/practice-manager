@@ -162,15 +162,25 @@ def _apply_rule(client, cs, rule_name, today, actor) -> Result:
     return result
 
 
+def _service_deadlines(cs: ClientService, rule_name: str):
+    """Keep obligations for the same service across a stop and restart.
+
+    A new subscription gets a new ClientService id. Reuse existing deadlines for
+    that client and catalogue service so that earlier work is neither duplicated
+    nor reassigned. A different service using the same rule has its own deadlines.
+    """
+    return Deadline.objects.filter(
+        client_id=cs.client_id, client_service__service_id=cs.service_id, rule=rule_name
+    ).select_for_update(of=("self",))
+
+
 def _apply_period(client, cs, rule_name, period: Period, actor, result: Result) -> None:
-    # Several services can use the same rule for the same month. A detached
-    # historical row has no reliable service identity and must not be adopted.
-    row, created = Deadline.objects.select_for_update().get_or_create(
+    row, created = _service_deadlines(cs, rule_name).get_or_create(
         client=client,
-        client_service=cs,
         rule=rule_name,
         period_key=period.key,
         defaults={
+            "client_service": cs,
             "label": period.label,
             "period_start": period.period_start,
             "period_end": period.period_end,
@@ -241,7 +251,7 @@ def _filings_seen(client, cs, rule_name, today, actor, result: Result) -> None:
     last = getattr(client, CH_RULES[rule_name])
     if not last:
         return
-    for row in cs.deadlines.filter(client=client, rule=rule_name, status=Deadline.Status.OPEN):
+    for row in _service_deadlines(cs, rule_name).open():
         if row.period_end and last >= row.period_end:
             row.status = Deadline.Status.DONE
             row.done_on = today
@@ -260,13 +270,9 @@ def _filings_seen(client, cs, rule_name, today, actor, result: Result) -> None:
 
 def _move_open_period(client, cs, rule_name, period: Period, actor, result: Result) -> None:
     """The year end moved with no filing: update the open deadline in place."""
-    if cs.deadlines.filter(client=client, rule=rule_name, period_key=period.key).exists():
+    if _service_deadlines(cs, rule_name).filter(period_key=period.key).exists():
         return
-    row = (
-        cs.deadlines.filter(client=client, rule=rule_name, status=Deadline.Status.OPEN)
-        .order_by("due_date")
-        .first()
-    )
+    row = _service_deadlines(cs, rule_name).open().order_by("due_date").first()
     if row is None:
         return
     previous = copy(row)

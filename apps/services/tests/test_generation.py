@@ -193,6 +193,42 @@ def accounts_client(**kwargs):
     return client
 
 
+def test_restarting_accounts_keeps_one_unfiled_obligation_and_its_tasks():
+    actor = owner()
+    client = accounts_client()
+    deadlines.generate_for_client(client, today=TODAY)
+    original = client.deadlines.get()
+    task_ids = set(original.tasks.values_list("pk", flat=True))
+    assert len(task_ids) == 2
+
+    services.end_service(actor, original.client_service, date(2026, 10, 31))
+    services.switch_on(actor, client, service("accounts"), starts_on=date(2026, 11, 1))
+    assert client.deadlines.get() == original
+    assert set(client.tasks.values_list("pk", flat=True)) == task_ids
+
+    # A later filing must still close the retained obligation after the restart.
+    client.last_accounts_made_up_to = date(2026, 3, 31)
+    client.next_accounts_made_up_to = date(2027, 3, 31)
+    client.next_accounts_due = date(2027, 12, 31)
+    client.save()
+    result = deadlines.generate_for_client(client, today=date(2026, 11, 2))
+    assert result.done == [original]
+    assert len(result.created) == 1
+    assert not deadlines.generate_for_client(client, today=date(2026, 11, 2))
+
+
+def test_restart_does_not_duplicate_a_period_already_filed_by_staff():
+    actor = owner()
+    client = accounts_client()
+    deadlines.generate_for_client(client, today=TODAY)
+    original = client.deadlines.get()
+    deadlines.mark_done(actor, original, done_on=TODAY)
+    services.end_service(actor, original.client_service, date(2026, 10, 31))
+    services.switch_on(actor, client, service("accounts"), starts_on=date(2026, 11, 1))
+    assert client.deadlines.get().status == Deadline.Status.DONE
+    assert client.tasks.count() == 2
+
+
 def test_ch_accounts_deadline_is_created_with_the_companies_house_source():
     client = accounts_client()
     deadlines.generate_for_client(client, today=TODAY)
